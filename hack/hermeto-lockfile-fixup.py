@@ -165,7 +165,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 LOCAL_GROUP_ID = "dev.knative.eventing"
@@ -673,6 +673,8 @@ QUARKUS_PLATFORM_BOM_AID = "quarkus-bom"
 # build needs -- including the Quarkus deployment tree -- so we can diff it
 # against the prefetch set. Env var ``QDEP_PREBUILT_REPOS`` may point at a dir
 # holding ``pkgrepo-<module>`` repos to reuse instead of rebuilding (dev speed).
+# The per-connector builds run CONCURRENTLY (see ``prebuild_closure_repos``);
+# worker count is ``FIXUP_BUILD_JOBS`` (default 4).
 _BUILD_GOALS = ("package", "-am", "-Drelease", "-DskipTests", "-DskipArchetypes")
 
 
@@ -810,12 +812,62 @@ def _build_full_closure_repo(root: Path, module: str) -> Path:
 
     The resulting repo holds the exact artifact closure the offline build
     resolves for ``module`` (runtime + Quarkus deployment/augmentation tree).
+    Output is captured (builds run concurrently, interleaved logs are useless)
+    and printed only on failure, together with the repo path for inspection.
     """
     repo = Path(tempfile.mkdtemp(prefix=f"qdep-{module}-"))
     cmd = ["./mvnw", "-q", *(_BUILD_GOALS[:1]), f"-pl={module}", *_BUILD_GOALS[1:],
            f"-Dmaven.repo.local={repo}", "--no-transfer-progress"]
-    subprocess.run(cmd, cwd=str(root), check=True)
+    proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.stderr.write(f"\nclosure build FAILED for {module} (repo kept at {repo}):\n")
+        sys.stderr.write(proc.stdout or "")
+        sys.stderr.write(proc.stderr or "")
+        raise SystemExit(1)
     return repo
+
+
+# Connector closure repos built up front by ``prebuild_closure_repos`` and
+# consumed (popped) by ``backfill_quarkus_deployment_deps``. module -> (repo, owned).
+_CLOSURE_REPOS: dict = {}
+
+
+def prebuild_closure_repos(root: Path) -> None:
+    """Build every connector's closure repo concurrently (the slow part).
+
+    ``backfill_quarkus_deployment_deps`` runs a cold ``mvn package -pl=<c> -am``
+    per connector; done sequentially that dominates the script's runtime. The
+    builds are independent (each into its own throwaway repo, each writing only
+    its own module's target/) so they are safe to run in parallel here, before
+    any lockfile is read or written. ``QDEP_PREBUILT_REPOS`` reuse is honored
+    per module exactly as before. Worker count: ``FIXUP_BUILD_JOBS`` (default 4).
+    """
+    modules = []
+    for lf in _reactor_lockfiles(root):
+        data = json.loads(lf.read_text())
+        if any(a.get("artifactId") == "quarkus-maven-plugin" for a in _iter_artifacts(data)):
+            modules.append((data["artifactId"], lf.resolve().parent.parent))
+    prebuilt = os.environ.get("QDEP_PREBUILT_REPOS")
+    todo = []
+    for module, module_root in modules:
+        reuse = Path(prebuilt) / f"pkgrepo-{module}" if prebuilt else None
+        if reuse and reuse.is_dir():
+            _CLOSURE_REPOS[module] = (reuse, False)
+        else:
+            todo.append((module, module_root))
+    if not modules:
+        return
+    if not todo:
+        print(f"reusing {len(modules)} prebuilt closure repo(s) from QDEP_PREBUILT_REPOS")
+        return
+    jobs = max(1, min(int(os.environ.get("FIXUP_BUILD_JOBS") or 4), len(todo)))
+    print(f"building {len(todo)} connector closure repo(s) with {jobs} parallel job(s)...")
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {pool.submit(_build_full_closure_repo, r, m): m for m, r in todo}
+        for future in as_completed(futures):
+            module = futures[future]
+            _CLOSURE_REPOS[module] = (future.result(), True)
+            print(f"  closure repo ready: {module}")
 
 
 def backfill_quarkus_deployment_deps(path: Path, data: dict, cache: dict) -> bool:
@@ -853,12 +905,16 @@ def backfill_quarkus_deployment_deps(path: Path, data: dict, cache: dict) -> boo
 
     module = data.get("artifactId")
     root = path.resolve().parent.parent  # <root>/<module>/lockfile.json
-    prebuilt = os.environ.get("QDEP_PREBUILT_REPOS")
-    reuse = Path(prebuilt) / f"pkgrepo-{module}" if prebuilt else None
-    if reuse and reuse.is_dir():
-        repo, owned = reuse, False
+    if module in _CLOSURE_REPOS:
+        # Prebuilt in parallel by ``prebuild_closure_repos``.
+        repo, owned = _CLOSURE_REPOS.pop(module)
     else:
-        repo, owned = _build_full_closure_repo(root, module), True
+        prebuilt = os.environ.get("QDEP_PREBUILT_REPOS")
+        reuse = Path(prebuilt) / f"pkgrepo-{module}" if prebuilt else None
+        if reuse and reuse.is_dir():
+            repo, owned = reuse, False
+        else:
+            repo, owned = _build_full_closure_repo(root, module), True
 
     try:
         union = _reactor_union_jar_keys(root, data)
@@ -914,6 +970,7 @@ def main(argv: list[str]) -> int:
     root = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parents[1]
     cache: dict = {}
     changed = 0
+    prebuild_closure_repos(root)
     for lf in _reactor_lockfiles(root):
         if process(lf, cache):
             print(f"fixed: {lf}")
