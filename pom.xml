@@ -71,6 +71,22 @@
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
+            <!-- brotli4j (pulled by camel-quarkus-platform-http -> quarkus-vertx-http)
+                 ships an os-detected platform-native jar (native-linux-x86_64,
+                 native-osx-aarch64, ...) which the platform-independent hermetic
+                 lockfile cannot cover; brotli HTTP compression is unused by
+                 connectors, so exclude it once here for every module. -->
+            <dependency>
+                <groupId>org.apache.camel.quarkus</groupId>
+                <artifactId>camel-quarkus-platform-http</artifactId>
+                <version>${camel.quarkus.platform.version}</version>
+                <exclusions>
+                    <exclusion>
+                        <groupId>com.aayushatharva.brotli4j</groupId>
+                        <artifactId>*</artifactId>
+                    </exclusion>
+                </exclusions>
+            </dependency>
 
             <!-- Citrus test framework -->
             <dependency>
